@@ -1,0 +1,663 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Şimdi Kutu Açma Zamanı</title>
+<script src="https://cdn.jsdelivr.net/npm/react@18/umd/react.production.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@babel/standalone/babel.min.js"></script>
+<style>*{box-sizing:border-box;margin:0;padding:0;}body{background:#080808;}</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useCallback } = React;
+
+const fontStyle = `
+  @import url('https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Raleway:wght@400;600;700;800&display=swap');
+  *{box-sizing:border-box;margin:0;padding:0;}
+  body{font-family:'Raleway',sans-serif;}
+  .bb{font-family:'Bebas Neue',sans-serif;}
+`;
+
+const C = {
+  y1:"#FFE000", y2:"#F5C800", y3:"#C9A000", y4:"#7A6000",
+  a1:"#1E1E1E", a2:"#161616", a3:"#0F0F0F", a4:"#080808",
+  text:"#F0ECD8", dim:"#8A8474", faint:"#3A3830",
+  green:"#4ADE80", red:"#c0392b",
+  border:"rgba(255,224,0,0.18)", borderDim:"rgba(255,255,255,0.06)",
+};
+
+const DEF_PLAYERS = [
+  {name:"Emre Kır",boxes:15},{name:"Burak Kartal",boxes:13},
+  {name:"Alp Emre Mercan",boxes:13},{name:"Gül Gök",boxes:13},
+  {name:"Baran Kıldiş",boxes:13},{name:"Eren Polat",boxes:13},
+  {name:"Zehranur Maden",boxes:7},{name:"Nida Şahin Polat",boxes:7},
+  {name:"Sefa Yiğit Turgut",boxes:7},{name:"Ceren Yılmaz",boxes:9},
+  {name:"Tekin Tekin",boxes:9},{name:"Petek Demir",boxes:9},
+];
+const DEF_PRIZES = [
+  {amount:500,count:8},{amount:1000,count:2},{amount:250,count:10},
+  {amount:300,count:10},{amount:200,count:10},{amount:1500,count:1},
+  {amount:100,count:10},{amount:400,count:10},{amount:600,count:8},
+  {amount:700,count:5},{amount:750,count:4},{amount:800,count:3},
+  {amount:900,count:3},{amount:150,count:10},{amount:350,count:10},
+];
+const DEF_TIERS = [
+  {from:1,to:5,  minPrize:0,   maxPrize:700},
+  {from:6,to:10, minPrize:0,   maxPrize:1500},
+  {from:11,to:15,minPrize:0,   maxPrize:2500},
+  {from:16,to:999,minPrize:3500,maxPrize:4000},
+];
+
+const SK_CFG  = "koyun-cfg-v5";
+const SK_GAME = "koyun-game-v5";
+const SK_UNDO = "koyun-undo-v5";
+
+async function stGet(key) {
+  try { const r = await window.storage.get(key); return r ? JSON.parse(r.value) : null; }
+  catch { try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : null; } catch { return null; } }
+}
+async function stSet(key, val) {
+  try { await window.storage.set(key, JSON.stringify(val)); } catch {}
+  try { localStorage.setItem(key, JSON.stringify(val)); } catch {}
+}
+async function stDel(key) {
+  try { await window.storage.delete(key); } catch {}
+  try { localStorage.removeItem(key); } catch {}
+}
+
+function shuffle(arr) {
+  const a = [...arr];
+  for (let i = a.length-1; i > 0; i--) {
+    const j = 0|Math.random()*(i+1); [a[i],a[j]]=[a[j],a[i]];
+  }
+  return a;
+}
+
+function buildNewGame(cfg) {
+  const pool = [];
+  cfg.prizes.forEach(p => { for (let i=0;i<p.count;i++) pool.push(p.amount); });
+  const shuffled = shuffle(pool);
+  const boxes = []; let id = 1;
+  cfg.players.forEach(p => {
+    for (let n=1; n<=p.boxes; n++) {
+      boxes.push({id:id++,owner:p.name,num:n,prize:null,opened:false,openOrder:null});
+    }
+  });
+  return { boxes, prizePool: shuffled, openCount: 0 };
+}
+
+function mergeGame(saved, cfg) {
+  if (!saved?.boxes?.length) return buildNewGame(cfg);
+  let maxId = saved.boxes.reduce((m,b)=>Math.max(m,b.id),0);
+  let boxes = [...saved.boxes];
+  cfg.players.forEach(p => {
+    const existing = boxes.filter(b=>b.owner===p.name);
+    if (existing.length === 0) {
+      for (let n=1;n<=p.boxes;n++) boxes.push({id:++maxId,owner:p.name,num:n,prize:null,opened:false,openOrder:null});
+    } else if (existing.length < p.boxes) {
+      const nums = existing.map(b=>b.num);
+      for (let n=1;n<=p.boxes;n++) if (!nums.includes(n)) boxes.push({id:++maxId,owner:p.name,num:n,prize:null,opened:false,openOrder:null});
+    } else if (existing.length > p.boxes) {
+      const toRm = existing.filter(b=>!b.opened).slice(-(existing.length-p.boxes));
+      boxes = boxes.filter(b=>!toRm.includes(b));
+    }
+  });
+  const names = cfg.players.map(p=>p.name);
+  boxes = boxes.filter(b=>names.includes(b.owner));
+  return { boxes, prizePool: saved.prizePool||[], openCount: saved.openCount||0 };
+}
+
+function getTieredCap(openedCount, tiers) {
+  for (const t of tiers) {
+    if (openedCount >= t.from && openedCount <= t.to) return {min:t.minPrize||0, max:t.maxPrize};
+  }
+  const last = tiers[tiers.length-1];
+  return {min:last.minPrize||0, max:last.maxPrize};
+}
+
+function computePrize(ownerName, boxes, prizePool, cfg) {
+  if (!prizePool.length) return { prize: 0, newPool: prizePool };
+  const ownerTotal  = (cfg.players.find(p=>p.name===ownerName)||{boxes:1}).boxes;
+  const ownerOpened = boxes.filter(b=>b.owner===ownerName&&b.opened).length;
+  const ownerEarned = boxes.filter(b=>b.owner===ownerName&&b.opened&&b.prize>0).reduce((s,b)=>s+b.prize,0);
+  const nextOpen    = ownerOpened + 1;
+  const tier        = getTieredCap(nextOpen, cfg.tiers);
+  const compRatio   = Math.min(1, nextOpen / ownerTotal);
+  const effectiveCap = Math.round(tier.min + (tier.max - tier.min) * Math.pow(compRatio, 0.7));
+  if (ownerEarned >= effectiveCap) return { prize: 0, newPool: prizePool };
+  const totalOpened = boxes.filter(b=>b.opened).length;
+  const avgOpens    = totalOpened / (cfg.players.length||1);
+  const openRatio   = avgOpens>0 ? (ownerOpened/avgOpens) : 1;
+  const prob = Math.min(0.90, Math.max(0.10, 0.45 * openRatio * (0.5 + compRatio*0.5)));
+  if (Math.random() > prob) return { prize: 0, newPool: prizePool };
+  const remaining = effectiveCap - ownerEarned;
+  const pool = [...prizePool];
+  for (let i=0; i<Math.min(8,pool.length); i++) {
+    if (pool[i] <= remaining) { const prize=pool[i]; pool.splice(i,1); return { prize, newPool: pool }; }
+  }
+  return { prize: 0, newPool: prizePool };
+}
+
+function spawnConfetti() {
+  const colors = ["#FFE000","#F5C800","#ffffff","#4ADE80","#F87171","#60A5FA","#C084FC"];
+  for (let i=0;i<55;i++) {
+    const el = document.createElement("div");
+    const size = 4+Math.random()*8;
+    el.style.cssText = `position:fixed;pointer-events:none;z-index:9999;width:${size}px;height:${size}px;left:${15+Math.random()*70}%;top:-20px;background:${colors[0|Math.random()*colors.length]};border-radius:${Math.random()>.4?"50%":"2px"};animation:cfal ${1.6+Math.random()*.8}s ${Math.random()*.6}s ease-in forwards;`;
+    document.body.appendChild(el);
+    setTimeout(()=>el.remove(), 2800);
+  }
+}
+
+const S = {
+  page:{background:C.a4,color:C.text,minHeight:"100vh",fontFamily:"'Raleway',sans-serif",overflowX:"hidden"},
+  header:{background:C.a3,borderBottom:`3px solid ${C.y1}`,textAlign:"center",padding:"28px 20px 20px",position:"relative"},
+  h1:{fontFamily:"'Bebas Neue',sans-serif",fontSize:"clamp(2rem,7vw,4rem)",color:C.y1,textShadow:`0 0 60px rgba(255,224,0,0.4),0 3px 0 rgba(0,0,0,0.8)`,lineHeight:1},
+  h1span:{color:"#fff"},
+  sub:{fontSize:"0.72rem",letterSpacing:"0.25em",textTransform:"uppercase",color:C.dim,marginTop:6},
+  headerLine:{display:"flex",alignItems:"center",gap:12,margin:"12px auto 0",maxWidth:500},
+  hl:{flex:1,height:1,background:`linear-gradient(90deg,transparent,${C.y3},transparent)`},
+  dia:{width:8,height:8,background:C.y1,transform:"rotate(45deg)",boxShadow:`0 0 10px rgba(255,224,0,0.6)`},
+  statsBar:{display:"flex",justifyContent:"center",background:C.a2,borderBottom:`1px solid ${C.borderDim}`,flexWrap:"wrap"},
+  statItem:{display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",padding:"13px 24px",borderRight:`1px solid ${C.borderDim}`,minWidth:80},
+  statVal:{fontFamily:"'Bebas Neue',sans-serif",fontSize:"1.5rem",color:C.y1,letterSpacing:"0.05em",lineHeight:1},
+  statLbl:{fontSize:"0.58rem",letterSpacing:"0.18em",textTransform:"uppercase",color:C.dim,marginTop:3},
+  navBar:{display:"flex",justifyContent:"center",background:C.a3,borderBottom:`1px solid ${C.border}`,flexWrap:"wrap"},
+  navTab:{padding:"13px 24px",border:"none",borderBottom:`3px solid transparent`,background:"transparent",color:C.dim,fontFamily:"'Raleway',sans-serif",fontWeight:700,fontSize:"0.78rem",letterSpacing:"0.12em",textTransform:"uppercase",cursor:"pointer"},
+  navTabActive:{color:C.y1,borderBottom:`3px solid ${C.y1}`},
+  filterBar:{padding:"10px 16px",display:"flex",gap:8,flexWrap:"wrap",alignItems:"center",borderBottom:`1px solid ${C.borderDim}`,background:C.a2,position:"sticky",top:0,zIndex:15},
+  filterLbl:{fontSize:"0.68rem",color:C.dim,letterSpacing:"0.12em",textTransform:"uppercase",marginRight:4},
+  filterBtn:{padding:"5px 14px",background:"transparent",border:`1px solid ${C.borderDim}`,color:C.dim,fontFamily:"'Raleway',sans-serif",fontSize:"0.74rem",fontWeight:600,borderRadius:3,cursor:"pointer"},
+  filterBtnActive:{borderColor:C.y3,color:C.y1,background:"rgba(255,224,0,0.06)"},
+  undoBtn:{marginLeft:"auto",borderColor:"rgba(255,100,100,0.3)",color:"#e57373"},
+  boxesWrap:{padding:"20px 14px",maxWidth:1400,margin:"0 auto"},
+  ownerSection:{marginBottom:28},
+  ownerHeader:{display:"flex",alignItems:"center",gap:12,marginBottom:10,padding:"9px 16px",background:"linear-gradient(90deg,rgba(255,224,0,0.07) 0%,transparent 100%)",borderLeft:`4px solid ${C.y1}`},
+  ownerName:{fontFamily:"'Bebas Neue',sans-serif",fontSize:"1.1rem",letterSpacing:"0.08em",color:C.y1},
+  ownerStats:{marginLeft:"auto",fontSize:"0.74rem",color:C.dim,textAlign:"right",lineHeight:1.5},
+  boxGrid:{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(88px,1fr))",gap:8},
+  modalOverlay:{position:"fixed",inset:0,background:"rgba(0,0,0,0.88)",zIndex:1000,display:"flex",alignItems:"center",justifyContent:"center",backdropFilter:"blur(10px)"},
+  modalBox:{background:C.a2,border:`1px solid ${C.y3}`,borderRadius:12,padding:"38px 30px",textAlign:"center",maxWidth:380,width:"90%",boxShadow:`0 0 0 1px rgba(255,224,0,0.06),0 30px 80px rgba(0,0,0,0.9)`,position:"relative",overflow:"hidden"},
+  modalStripe:{position:"absolute",top:0,left:0,right:0,height:3,background:`linear-gradient(90deg,transparent,${C.y1},transparent)`},
+  modalEmoji:{fontSize:"3.4rem",display:"block",marginBottom:14},
+  modalH2:{fontFamily:"'Bebas Neue',sans-serif",fontSize:"2.4rem",letterSpacing:"0.04em",color:C.y1,marginBottom:6,textShadow:`0 0 40px rgba(255,224,0,0.5)`},
+  modalH2Empty:{fontFamily:"'Bebas Neue',sans-serif",fontSize:"1.6rem",color:C.dim,marginBottom:6},
+  modalP:{color:C.dim,fontSize:"0.86rem",marginBottom:22,lineHeight:1.7},
+  modalBtn:{padding:"12px 32px",background:C.y1,border:"none",borderRadius:6,color:"#000",fontFamily:"'Raleway',sans-serif",fontWeight:800,fontSize:"0.85rem",letterSpacing:"0.15em",textTransform:"uppercase",cursor:"pointer"},
+  modalBtnCancel:{background:C.a1,color:C.dim,border:`1px solid ${C.borderDim}`},
+  scoreCon:{padding:"22px 14px",maxWidth:920,margin:"0 auto"},
+  scoreTitle:{fontFamily:"'Bebas Neue',sans-serif",fontSize:"2rem",letterSpacing:"0.08em",color:C.y1,textAlign:"center",marginBottom:22},
+  adminCon:{padding:"22px 14px",maxWidth:820,margin:"0 auto"},
+  adminTitle:{fontFamily:"'Bebas Neue',sans-serif",fontSize:"1.8rem",letterSpacing:"0.08em",color:C.y1,marginBottom:18},
+  adminSec:{background:C.a2,border:`1px solid ${C.borderDim}`,borderRadius:8,padding:18,marginBottom:16},
+  adminSecH:{fontSize:"0.72rem",letterSpacing:"0.18em",textTransform:"uppercase",color:C.y3,marginBottom:13,fontWeight:700},
+  inp:{flex:1,minWidth:120,padding:"9px 11px",background:C.a3,border:`1px solid ${C.borderDim}`,color:C.text,fontFamily:"'Raleway',sans-serif",fontSize:"0.86rem",borderRadius:5,outline:"none"},
+  btn:{padding:"9px 16px",background:C.y1,border:"none",borderRadius:5,color:"#000",fontFamily:"'Raleway',sans-serif",fontWeight:800,fontSize:"0.8rem",cursor:"pointer",whiteSpace:"nowrap"},
+  btnDanger:{background:"#c0392b",color:"#fff"},
+  btnSecondary:{background:C.a3,color:C.y1,border:`1px solid ${C.y4}`},
+  infoBox:{padding:"11px 13px",background:"rgba(255,224,0,0.04)",border:"1px solid rgba(255,224,0,0.12)",borderRadius:6,fontSize:"0.78rem",color:C.dim,marginTop:11,lineHeight:1.8},
+  tierRow:{display:"flex",alignItems:"center",gap:6,padding:"8px 0",borderBottom:`1px solid ${C.borderDim}`,flexWrap:"wrap"},
+  tierInp:{width:70,padding:"7px 8px",background:C.a3,border:`1px solid ${C.borderDim}`,color:C.text,fontFamily:"'Raleway',sans-serif",fontSize:"0.82rem",borderRadius:5,textAlign:"center",outline:"none"},
+  tierLbl:{fontSize:"0.7rem",color:C.dim,whiteSpace:"nowrap"},
+};
+
+function BoxCard({ box, onOpen }) {
+  const [flipped, setFlipped] = useState(box.opened);
+  const handleClick = () => {
+    if (box.opened) return;
+    setFlipped(true);
+    setTimeout(()=>onOpen(box.id), 300);
+  };
+  useEffect(()=>{ if(box.opened) setFlipped(true); else setFlipped(false); },[box.opened]);
+
+  const frontStyle = {
+    position:"absolute",inset:0,borderRadius:8,backfaceVisibility:"hidden",
+    display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",gap:2,
+    background:"linear-gradient(150deg,#262626,#111111)",
+    border:`1px solid rgba(255,224,0,0.2)`,
+    boxShadow:"0 4px 20px rgba(0,0,0,0.6),inset 0 1px 0 rgba(255,224,0,0.08)",
+    transition:"all .3s",
+  };
+  const backStyle = {
+    position:"absolute",inset:0,borderRadius:8,backfaceVisibility:"hidden",
+    display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",gap:2,
+    background: box.prize>0 ? "linear-gradient(150deg,#1A2A12,#0D1A08)" : "linear-gradient(150deg,#1C1C1C,#0F0F0F)",
+    border: box.prize>0 ? "1px solid rgba(74,222,128,0.35)" : "1px solid rgba(255,255,255,0.07)",
+    transform:"rotateY(180deg)",
+  };
+
+  return (
+    <div style={{aspectRatio:"1",perspective:700,cursor:box.opened?"default":"pointer"}} onClick={handleClick}>
+      <div style={{width:"100%",height:"100%",position:"relative",transformStyle:"preserve-3d",transition:"transform .65s cubic-bezier(.4,0,.2,1)",transform:flipped?"rotateY(180deg)":"rotateY(0)"}}>
+        <div style={frontStyle}>
+          <div style={{fontSize:"1.6rem",filter:"drop-shadow(0 2px 6px rgba(255,224,0,0.4))"}}>🎁</div>
+          <div style={{fontFamily:"'Bebas Neue',sans-serif",fontSize:"0.82rem",color:"#F5C800",letterSpacing:"0.06em"}}>{box.num}</div>
+          <div style={{fontSize:"0.55rem",color:"#8A8474",textAlign:"center",padding:"0 3px",lineHeight:1.2}}>{box.owner.split(" ")[0]}</div>
+        </div>
+        <div style={backStyle}>
+          {box.prize>0
+            ? <div style={{fontFamily:"'Bebas Neue',sans-serif",fontSize:"0.92rem",color:"#4ADE80",letterSpacing:"0.04em",textAlign:"center"}}>{box.prize.toLocaleString("tr-TR")} ₺</div>
+            : <div style={{fontSize:"1.2rem",color:"#3A3830"}}>😶</div>
+          }
+          <div style={{fontSize:"0.5rem",color:"rgba(255,255,255,0.15)"}}>#{box.num}</div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function App() {
+  const [tab, setTab]           = useState("game");
+  const [filter, setFilter]     = useState("all");
+  const [cfg, setCfgRaw]        = useState(null);
+  const [gs, setGsRaw]          = useState(null);
+  const [undoStack, setUndoRaw] = useState([]);
+  const [loading, setLoading]   = useState(true);
+  const [modal, setModal]       = useState(null);
+  const [confirm, setConfirm]   = useState(null);
+  const [importTxt, setImportTxt] = useState("");
+  const [showImport, setShowImport] = useState(false);
+  const [newPlayer, setNewPlayer] = useState({name:"",boxes:""});
+  const [newPrize, setNewPrize]   = useState({amount:"",count:""});
+
+  const saveCfg  = useCallback(async c => { await stSet(SK_CFG,  c); }, []);
+  const saveGame = useCallback(async g => { await stSet(SK_GAME, g); }, []);
+  const saveUndo = useCallback(async u => { await stSet(SK_UNDO, u); }, []);
+
+  useEffect(() => {
+    (async () => {
+      let c = await stGet(SK_CFG);
+      if (!c || !c.players) c = {players:DEF_PLAYERS, prizes:DEF_PRIZES, tiers:DEF_TIERS};
+      if (!c.tiers || !Array.isArray(c.tiers)) c.tiers = DEF_TIERS;
+      let g = await stGet(SK_GAME);
+      g = mergeGame(g, c);
+      let u = await stGet(SK_UNDO) || [];
+      setCfgRaw(c); setGsRaw(g); setUndoRaw(u);
+      setLoading(false);
+    })();
+  }, []);
+
+  if (loading) return (
+    <div style={{...S.page,display:"flex",alignItems:"center",justifyContent:"center",height:"100vh"}}>
+      <div style={{fontFamily:"'Bebas Neue',sans-serif",fontSize:"2rem",color:C.y1,letterSpacing:"0.1em"}}>Yükleniyor…</div>
+    </div>
+  );
+
+  const totalBoxes   = gs.boxes.length;
+  const openedBoxes  = gs.boxes.filter(b=>b.opened).length;
+  const totalPrize   = gs.boxes.filter(b=>b.opened&&b.prize>0).reduce((s,b)=>s+b.prize,0);
+
+  const openBox = async (boxId) => {
+    const box = gs.boxes.find(b=>b.id===boxId);
+    if (!box || box.opened) return;
+    const snap = JSON.parse(JSON.stringify(gs));
+    const newUndo = [...undoStack, snap].slice(-10);
+    setUndoRaw(newUndo); await saveUndo(newUndo);
+    const { prize, newPool } = computePrize(box.owner, gs.boxes, gs.prizePool, cfg);
+    const newBoxes = gs.boxes.map(b => b.id===boxId ? {...b,prize,opened:true,openOrder:gs.openCount+1} : b);
+    const newGs = {...gs, boxes:newBoxes, prizePool:newPool, openCount:gs.openCount+1};
+    setGsRaw(newGs); await saveGame(newGs);
+    setTimeout(() => {
+      setModal({
+        emoji: prize>0 ? "🎉" : "😔",
+        title: prize>0 ? prize.toLocaleString("tr-TR")+" ₺" : "Boş Kutu",
+        desc: prize>0
+          ? React.createElement(React.Fragment,null,React.createElement("strong",null,box.owner),"'in ",React.createElement("strong",null,"#"+box.num)," numaralı kutusundan ödül çıktı!")
+          : React.createElement(React.Fragment,null,React.createElement("strong",null,box.owner),"'in ",React.createElement("strong",null,"#"+box.num)," numaralı kutusu boştu."),
+        isWin: prize>0,
+      });
+      if (prize>0) spawnConfetti();
+    }, 650);
+  };
+
+  const doUndo = () => setConfirm({
+    title:"Son Hamleyi Geri Al",
+    desc:"Son açılan kutu kapatılacak ve ödülü iade edilecek.",
+    onOk: async () => {
+      const prev = undoStack[undoStack.length-1];
+      const newUndo = undoStack.slice(0,-1);
+      setUndoRaw(newUndo); await saveUndo(newUndo);
+      setGsRaw({...prev}); await saveGame(prev);
+    }
+  });
+
+  const doReset = () => setConfirm({
+    title:"Oyunu Sıfırla",
+    desc:"Tüm açılmış kutular silinecek ve ödüller yeniden oluşturulacak.",
+    onOk: async () => {
+      const fresh = buildNewGame(cfg);
+      await stDel(SK_GAME);
+      await stDel(SK_UNDO);
+      await stSet(SK_GAME, fresh);
+      await stSet(SK_UNDO, []);
+      setUndoRaw([]);
+      setGsRaw({...fresh});
+      setFilter("all");
+      setTab("game");
+    }
+  });
+
+  const addPlayer = async () => {
+    const name = newPlayer.name.trim();
+    const boxes = parseInt(newPlayer.boxes)||0;
+    if (!name||boxes<1) return;
+    if (cfg.players.find(p=>p.name.toLowerCase()===name.toLowerCase())) return;
+    const newCfg = {...cfg, players:[...cfg.players,{name,boxes}]};
+    const newGs = mergeGame(gs, newCfg);
+    setCfgRaw(newCfg); await saveCfg(newCfg);
+    setGsRaw(newGs); await saveGame(newGs);
+    setNewPlayer({name:"",boxes:""});
+  };
+  const removePlayer = (idx) => setConfirm({
+    title:"Oyuncuyu Sil",
+    desc:cfg.players[idx].name+" silinsin mi?",
+    onOk: async () => {
+      const newCfg = {...cfg, players:cfg.players.filter((_,i)=>i!==idx)};
+      const newGs = mergeGame(gs, newCfg);
+      setCfgRaw(newCfg); await saveCfg(newCfg);
+      setGsRaw(newGs); await saveGame(newGs);
+    }
+  });
+
+  const addPrize = async () => {
+    const amount = parseInt(newPrize.amount)||0;
+    const count  = parseInt(newPrize.count)||0;
+    if (amount<1||count<1) return;
+    let prizes = [...cfg.prizes];
+    const ex = prizes.find(p=>p.amount===amount);
+    if (ex) ex.count+=count; else prizes.push({amount,count});
+    prizes.sort((a,b)=>a.amount-b.amount);
+    const newCfg = {...cfg, prizes};
+    setCfgRaw(newCfg); await saveCfg(newCfg);
+    setNewPrize({amount:"",count:""});
+  };
+  const removePrize = async (idx) => {
+    const newCfg = {...cfg, prizes:cfg.prizes.filter((_,i)=>i!==idx)};
+    setCfgRaw(newCfg); await saveCfg(newCfg);
+  };
+
+  const updateTier = async (idx, field, val) => {
+    const tiers = cfg.tiers.map((t,i)=> i===idx ? {...t,[field]:parseInt(val)||0} : t);
+    const newCfg = {...cfg, tiers};
+    setCfgRaw(newCfg); await saveCfg(newCfg);
+  };
+  const addTier = async () => {
+    const last = cfg.tiers[cfg.tiers.length-1];
+    const newFrom = last.to>=999 ? last.from+10 : last.to+1;
+    const tiers = [...cfg.tiers.map((t,i)=> i===cfg.tiers.length-1 && t.to>=999 ? {...t,to:newFrom-1} : t), {from:newFrom,to:999,minPrize:0,maxPrize:5000}];
+    const newCfg = {...cfg, tiers};
+    setCfgRaw(newCfg); await saveCfg(newCfg);
+  };
+  const removeTier = async (idx) => {
+    if (cfg.tiers.length<=1) return;
+    const newCfg = {...cfg, tiers:cfg.tiers.filter((_,i)=>i!==idx)};
+    setCfgRaw(newCfg); await saveCfg(newCfg);
+  };
+
+  const exportData = async () => {
+    const payload = JSON.stringify({cfg, gs, undoStack, exportedAt:new Date().toISOString()});
+    try { await navigator.clipboard.writeText(payload); setModal({emoji:"✅",title:"Kopyalandı",desc:"Yedek panoya kopyalandı. Not defterine yapıştırıp kaydet.",isWin:false}); }
+    catch { setModal({emoji:"ℹ️",title:"Kopyalanamadı",desc:"Lütfen manuel olarak kopyala.",isWin:false}); }
+  };
+  const importData = () => {
+    try {
+      const payload = JSON.parse(importTxt);
+      if (!payload.cfg||!payload.gs) throw new Error("Geçersiz");
+      setConfirm({title:"Yedekten Yükle",desc:"Mevcut tüm veri bu yedekle değiştirilecek. Emin misin?", onOk:async()=>{
+        setCfgRaw(payload.cfg); await saveCfg(payload.cfg);
+        setGsRaw(payload.gs); await saveGame(payload.gs);
+        const u = payload.undoStack||[];
+        setUndoRaw(u); await saveUndo(u);
+        setImportTxt(""); setShowImport(false); setTab("game");
+      }});
+    } catch { setModal({emoji:"❌",title:"Hata",desc:"Geçersiz yedek verisi.",isWin:false}); }
+  };
+
+  const renderBoxes = () => {
+    return cfg.players.map(player => {
+      const pboxes = gs.boxes.filter(b => {
+        if (b.owner !== player.name) return false;
+        if (filter==="closed") return !b.opened;
+        if (filter==="opened") return b.opened;
+        return true;
+      });
+      if (!pboxes.length) return null;
+      const oc = gs.boxes.filter(b=>b.owner===player.name&&b.opened).length;
+      const tl = gs.boxes.filter(b=>b.owner===player.name&&b.opened&&b.prize>0).reduce((s,b)=>s+b.prize,0);
+      return (
+        <div key={player.name} style={S.ownerSection}>
+          <div style={S.ownerHeader}>
+            <div style={S.ownerName}>{player.name}</div>
+            <div style={S.ownerStats}>
+              <strong style={{color:C.text}}>{oc}</strong> / {player.boxes} kutu &nbsp;&middot;&nbsp; Kazanç: <strong style={{color:C.text}}>{tl.toLocaleString("tr-TR")} ₺</strong>
+            </div>
+          </div>
+          <div style={S.boxGrid}>
+            {pboxes.map(box => <BoxCard key={`${box.id}-${box.opened}`} box={box} onOpen={openBox} />)}
+          </div>
+        </div>
+      );
+    });
+  };
+
+  const renderScore = () => {
+    const scores = cfg.players.map(p => {
+      const pb = gs.boxes.filter(b=>b.owner===p.name);
+      const opened = pb.filter(b=>b.opened).length;
+      const earned = pb.filter(b=>b.opened&&b.prize>0).reduce((s,b)=>s+b.prize,0);
+      return {name:p.name,total:p.boxes,opened,earned};
+    }).sort((a,b)=>b.earned-a.earned);
+    const medals = ["🥇","🥈","🥉"];
+    return scores.map((s,i) => {
+      const pct = s.total>0 ? (s.opened/s.total*100).toFixed(0) : 0;
+      return (
+        <tr key={s.name} style={{borderBottom:`1px solid ${C.borderDim}`}}>
+          <td style={{padding:"12px 13px",fontFamily:"'Bebas Neue',sans-serif",fontSize:"1rem",color:i===0?C.y1:i===1?"#C8C8C8":i===2?"#CD8B3A":C.dim}}>
+            {medals[i]||i+1}
+          </td>
+          <td style={{padding:"12px 13px",fontWeight:800,fontSize:"0.9rem",color:C.text}}>{s.name}</td>
+          <td style={{padding:"12px 13px",color:C.dim,fontSize:"0.86rem"}}>
+            <strong style={{color:C.text}}>{s.opened}</strong> / {s.total}
+            <div style={{width:"100%",height:3,background:"rgba(255,255,255,0.05)",borderRadius:2,marginTop:4}}>
+              <div style={{height:"100%",width:`${pct}%`,background:`linear-gradient(90deg,${C.y4},${C.y1})`,borderRadius:2}}/>
+            </div>
+          </td>
+          <td style={{padding:"12px 13px",fontFamily:"'Bebas Neue',sans-serif",fontSize:"1.05rem",color:C.green,letterSpacing:"0.04em"}}>
+            {s.earned.toLocaleString("tr-TR")} ₺
+          </td>
+        </tr>
+      );
+    });
+  };
+
+  const tierSummary = cfg.tiers.map(t => {
+    const toStr = t.to>=999 ? "+" : "–"+t.to;
+    return `${t.from}${toStr}: ${t.minPrize>0?t.minPrize.toLocaleString("tr-TR")+"–":""}${t.maxPrize.toLocaleString("tr-TR")}₺`;
+  }).join(" · ");
+  const tp = cfg.prizes.reduce((s,p)=>s+p.count,0);
+  const tv = cfg.prizes.reduce((s,p)=>s+p.amount*p.count,0);
+  const rem = gs.prizePool ? gs.prizePool.length : 0;
+
+  return (
+    <React.Fragment>
+      <style>{fontStyle}</style>
+      <style>{`
+        @keyframes cfal{0%{transform:translateY(-80px) rotate(0);opacity:1}100%{transform:translateY(105vh) rotate(800deg);opacity:0}}
+        table{width:100%;border-collapse:collapse;}
+        thead tr{background:rgba(255,224,0,0.05);border-bottom:2px solid ${C.y4};}
+        thead th{padding:10px 13px;text-align:left;font-size:0.68rem;letter-spacing:0.18em;text-transform:uppercase;color:${C.y3};font-weight:700;}
+        textarea{width:100%;height:80px;resize:vertical;padding:9px 11px;background:${C.a3};border:1px solid ${C.borderDim};color:${C.text};font-family:'Raleway',sans-serif;font-size:0.78rem;border-radius:5px;outline:none;}
+        input:focus{border-color:${C.y3}!important;}
+      `}</style>
+
+      <div style={S.page}>
+        <header style={S.header}>
+          <div style={{position:"absolute",top:-60,left:"50%",transform:"translateX(-50%)",width:400,height:200,background:"radial-gradient(ellipse,rgba(255,224,0,0.12) 0%,transparent 70%)",pointerEvents:"none"}}/>
+          <div style={S.h1} className="bb">Şimdi Kutu<br/><span style={S.h1span}>Açma</span> Zamanı</div>
+          <div style={S.sub}>Her kutuda bir sürpriz seni bekliyor</div>
+          <div style={S.headerLine}><div style={S.hl}/><div style={S.dia}/><div style={S.hl}/></div>
+        </header>
+
+        <div style={S.statsBar}>
+          {[["AÇILAN",openedBoxes],["KALAN",totalBoxes-openedBoxes],["DAĞITILAN",totalPrize.toLocaleString("tr-TR")+" ₺"],["OYUNCU",cfg.players.length]].map(([lbl,val],i,arr)=>(
+            <div key={lbl} style={{...S.statItem,...(i===arr.length-1?{borderRight:"none"}:{})}}>
+              <span style={S.statVal} className="bb">{val}</span>
+              <span style={S.statLbl}>{lbl}</span>
+            </div>
+          ))}
+        </div>
+
+        <div style={S.navBar}>
+          {[["game","🎮 Oyun"],["scores","🏆 Skor"],["admin","⚙️ Düzenle"]].map(([key,lbl])=>(
+            <button key={key} style={{...S.navTab,...(tab===key?S.navTabActive:{})}} onClick={()=>setTab(key)}>{lbl}</button>
+          ))}
+        </div>
+
+        {tab==="game" && <React.Fragment>
+          <div style={S.filterBar}>
+            <span style={S.filterLbl}>Göster:</span>
+            {[["all","Tümü"],["closed","Açılmamış"],["opened","Açılmış"]].map(([f,lbl])=>(
+              <button key={f} style={{...S.filterBtn,...(filter===f?S.filterBtnActive:{})}} onClick={()=>setFilter(f)}>{lbl}</button>
+            ))}
+            {undoStack.length>0 && (
+              <button style={{...S.filterBtn,...S.undoBtn,marginLeft:"auto"}} onClick={doUndo}>↩ Geri Al ({undoStack.length})</button>
+            )}
+          </div>
+          <div style={S.boxesWrap}>{renderBoxes()}</div>
+        </React.Fragment>}
+
+        {tab==="scores" && (
+          <div style={S.scoreCon}>
+            <div style={S.scoreTitle} className="bb">Skor Tablosu</div>
+            <table><thead><tr><th>#</th><th>Oyuncu</th><th>Açılan / Toplam</th><th>Kazanılan</th></tr></thead>
+              <tbody>{renderScore()}</tbody>
+            </table>
+          </div>
+        )}
+
+        {tab==="admin" && (
+          <div style={S.adminCon}>
+            <div style={S.adminTitle} className="bb">Oyunu Düzenle</div>
+
+            <div style={S.adminSec}>
+              <div style={S.adminSecH}>👤 Oyuncu Ekle / Kaldır</div>
+              <div style={{display:"flex",gap:8,flexWrap:"wrap",marginBottom:12}}>
+                <input style={S.inp} placeholder="Ad Soyad" value={newPlayer.name} onChange={e=>setNewPlayer(p=>({...p,name:e.target.value}))} onKeyDown={e=>e.key==="Enter"&&addPlayer()}/>
+                <input style={{...S.inp,maxWidth:120}} placeholder="Kutu sayısı" type="number" min="1" value={newPlayer.boxes} onChange={e=>setNewPlayer(p=>({...p,boxes:e.target.value}))} onKeyDown={e=>e.key==="Enter"&&addPlayer()}/>
+                <button style={S.btn} onClick={addPlayer}>+ Ekle</button>
+              </div>
+              <ul style={{listStyle:"none"}}>
+                {cfg.players.map((p,i)=>(
+                  <li key={p.name} style={{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"8px 10px",borderBottom:`1px solid ${C.borderDim}`,fontSize:"0.84rem"}}>
+                    <span>👤 {p.name} — <strong>{p.boxes}</strong> kutu</span>
+                    <button style={{background:"none",border:"none",color:C.red,cursor:"pointer",fontSize:"1rem",padding:"2px 8px"}} onClick={()=>removePlayer(i)}>✕</button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+
+            <div style={S.adminSec}>
+              <div style={S.adminSecH}>💰 Ödül Havuzu</div>
+              <div style={{display:"flex",gap:8,flexWrap:"wrap",marginBottom:12}}>
+                <input style={S.inp} placeholder="Tutar (₺)" type="number" min="1" value={newPrize.amount} onChange={e=>setNewPrize(p=>({...p,amount:e.target.value}))} onKeyDown={e=>e.key==="Enter"&&addPrize()}/>
+                <input style={{...S.inp,maxWidth:100}} placeholder="Adet" type="number" min="1" value={newPrize.count} onChange={e=>setNewPrize(p=>({...p,count:e.target.value}))} onKeyDown={e=>e.key==="Enter"&&addPrize()}/>
+                <button style={S.btn} onClick={addPrize}>+ Ekle</button>
+              </div>
+              <ul style={{listStyle:"none"}}>
+                {cfg.prizes.map((p,i)=>(
+                  <li key={i} style={{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"8px 10px",borderBottom:`1px solid ${C.borderDim}`,fontSize:"0.84rem"}}>
+                    <span>💰 {p.amount.toLocaleString("tr-TR")} ₺ — <strong>{p.count}</strong> adet</span>
+                    <button style={{background:"none",border:"none",color:C.red,cursor:"pointer",fontSize:"1rem",padding:"2px 8px"}} onClick={()=>removePrize(i)}>✕</button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+
+            <div style={S.adminSec}>
+              <div style={S.adminSecH}>📊 Kademeli Kazanç Limitleri</div>
+              <div style={{fontSize:"0.72rem",color:C.dim,marginBottom:12,lineHeight:1.5}}>Kutu aralıklarını ve kazanç limitlerini düzenle.</div>
+              {cfg.tiers.map((t,i)=>(
+                <div key={i} style={{...S.tierRow,...(i===cfg.tiers.length-1?{borderBottom:"none"}:{})}}>
+                  <span style={S.tierLbl}>{i+1}.</span>
+                  <input style={S.tierInp} type="number" min="1" value={t.from} onChange={e=>updateTier(i,"from",e.target.value)}/>
+                  <span style={S.tierLbl}>–</span>
+                  <input style={S.tierInp} type="number" min="1" value={t.to>=999?"":t.to} placeholder="∞" onChange={e=>updateTier(i,"to",e.target.value||999)}/>
+                  <span style={S.tierLbl}>kutu Min:</span>
+                  <input style={S.tierInp} type="number" min="0" value={t.minPrize||0} onChange={e=>updateTier(i,"minPrize",e.target.value)}/>
+                  <span style={S.tierLbl}>Max:</span>
+                  <input style={S.tierInp} type="number" min="0" value={t.maxPrize} onChange={e=>updateTier(i,"maxPrize",e.target.value)}/>
+                  <span style={S.tierLbl}>₺</span>
+                  {cfg.tiers.length>1 && <button style={{background:"none",border:"none",color:C.red,cursor:"pointer",fontSize:"1rem",padding:"2px 8px"}} onClick={()=>removeTier(i)}>✕</button>}
+                </div>
+              ))}
+              <div style={{display:"flex",gap:8,marginTop:12}}>
+                <button style={{...S.btn,...S.btnSecondary}} onClick={addTier}>+ Kademe Ekle</button>
+              </div>
+              <div style={S.infoBox}>
+                📦 Kutu: <strong>{gs.boxes.length}</strong> · 💰 Ödül: <strong>{tp}</strong> adet · 💵 <strong>{tv.toLocaleString("tr-TR")} ₺</strong><br/>
+                🎲 Havuzda kalan: <strong style={{color:C.y2}}>{rem} adet</strong><br/>
+                📊 {tierSummary}
+              </div>
+            </div>
+
+            <div style={S.adminSec}>
+              <div style={S.adminSecH}>💾 Yedek Al / Geri Yükle</div>
+              <div style={{display:"flex",gap:8,flexWrap:"wrap",marginBottom:showImport?12:0}}>
+                <button style={S.btn} onClick={exportData}>📋 Yedeği Kopyala</button>
+                <button style={{...S.btn,...S.btnSecondary}} onClick={()=>setShowImport(v=>!v)}>📥 Yedekten Yükle</button>
+              </div>
+              {showImport && <React.Fragment>
+                <textarea value={importTxt} onChange={e=>setImportTxt(e.target.value)} placeholder="Yedek kodunu buraya yapıştır..."/>
+                <div style={{display:"flex",gap:8,marginTop:8}}>
+                  <button style={S.btn} onClick={importData}>✅ Yükle</button>
+                  <button style={{...S.btn,background:C.a3,color:C.dim,border:`1px solid ${C.borderDim}`}} onClick={()=>{setShowImport(false);setImportTxt("");}}>İptal</button>
+                </div>
+              </React.Fragment>}
+            </div>
+
+            <div style={S.adminSec}>
+              <div style={S.adminSecH}>🔄 Oyunu Sıfırla</div>
+              <p style={{fontSize:"0.8rem",color:C.dim,marginBottom:14,lineHeight:1.6}}>Oyuncu ve ödül listesi korunur. Tüm açılmış kutular sıfırlanır.</p>
+              <button style={{...S.btn,...S.btnDanger}} onClick={doReset}>⚠️ Sıfırla &amp; Yeniden Başlat</button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {modal && (
+        <div style={S.modalOverlay} onClick={e=>e.target===e.currentTarget&&setModal(null)}>
+          <div style={S.modalBox}>
+            <div style={S.modalStripe}/>
+            <span style={S.modalEmoji}>{modal.emoji}</span>
+            <div style={modal.isWin?S.modalH2:S.modalH2Empty} className="bb">{modal.title}</div>
+            <p style={S.modalP}>{modal.desc}</p>
+            <button style={S.modalBtn} onClick={()=>setModal(null)}>Devam Et</button>
+          </div>
+        </div>
+      )}
+
+      {confirm && (
+        <div style={S.modalOverlay} onClick={e=>e.target===e.currentTarget&&setConfirm(null)}>
+          <div style={S.modalBox}>
+            <div style={S.modalStripe}/>
+            <span style={S.modalEmoji}>⚠️</span>
+            <div style={{fontFamily:"'Bebas Neue',sans-serif",fontSize:"1.4rem",color:C.text,marginBottom:8}} className="bb">{confirm.title}</div>
+            <p style={S.modalP}>{confirm.desc}</p>
+            <div style={{display:"flex",gap:10,justifyContent:"center"}}>
+              <button style={{...S.modalBtn,...S.modalBtnCancel}} onClick={()=>setConfirm(null)}>İptal</button>
+              <button style={S.modalBtn} onClick={()=>{const ok=confirm.onOk;setConfirm(null);ok();}}>Evet</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </React.Fragment>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+</script>
+</body>
+</html>
